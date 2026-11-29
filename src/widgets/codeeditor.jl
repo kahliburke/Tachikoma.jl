@@ -308,6 +308,10 @@ mutable struct CodeEditor
     # Command-line mode (:wq, :w, :q, etc.)
     command_buffer::Vector{Char}
     last_command::String               # set on Enter; consumed by host via pending_command!()
+
+    # Content-area rect from the last render — the widget hit-tests
+    # its own mouse events against this instead of the host caching the rect.
+    last_area::Rect
 end
 
 """
@@ -343,7 +347,7 @@ function CodeEditor(;
                false,
                Vector{Char}[], false,
                Char[], Tuple{Int, Int}[], 0,
-               Char[], "")
+               Char[], "", Rect(0, 0, 0, 0))
 end
 
 focusable(::CodeEditor) = true
@@ -359,6 +363,59 @@ function pending_command!(ce::CodeEditor)
     cmd = ce.last_command
     ce.last_command = ""
     cmd
+end
+
+"""Scroll the viewport by `delta` lines, keeping the cursor visible.
+
+Mirrors the previous host-side behaviour: the viewport height is the raw
+content-area height from the last render; if the cursor would leave the
+viewport it is dragged along to the boundary row.
+"""
+function scroll!(ce::CodeEditor, delta::Int)
+    n = length(ce.lines)
+    vh = ce.last_area.height
+    new_top = clamp(ce.scroll_offset + delta, 0, max(0, n - vh))
+    if ce.cursor_row < new_top + 1
+        ce.cursor_row = new_top + 1
+    elseif ce.cursor_row > new_top + vh
+        ce.cursor_row = new_top + vh
+    end
+    ce.scroll_offset = new_top
+    return nothing
+end
+
+"""Mouse handling for the editor: the wheel scrolls the viewport (3 rows per
+notch; left/right scroll events move the line horizontally) and a left press
+maps the screen cell to an absolute document position — stripping the
+line-number gutter, adding the horizontal scroll back, and clamping the
+cursor to the line length so the next keystroke can't BoundsError — then
+focuses the editor. Returns `true` when the event lies inside the editor's
+content area.
+"""
+function handle_mouse!(ce::CodeEditor, evt::MouseEvent)::Bool
+    a = ce.last_area
+    (a.width > 0 && a.height > 0 && Base.contains(a, evt.x, evt.y)) || return false
+    evt.action == mouse_press || return false
+    if evt.button == mouse_scroll_up || evt.button == mouse_scroll_down
+        scroll!(ce, evt.button == mouse_scroll_down ? 3 : -3)
+        return true
+    elseif evt.button == mouse_scroll_left || evt.button == mouse_scroll_right
+        ce.h_scroll = max(0, ce.h_scroll +
+            (evt.button == mouse_scroll_right ? 3 : -3))
+        return true
+    elseif evt.button == mouse_left
+        gutter = ce.show_line_numbers ? ndigits(max(1, length(ce.lines))) + 1 : 0
+        row = ce.scroll_offset + (evt.y - a.y) + 1   # +1: cursor_row is 1-based
+        ce.cursor_row = clamp(row, 1, max(1, length(ce.lines)))
+        line = ce.lines[ce.cursor_row]
+        col = evt.x - a.x - gutter + ce.h_scroll
+        # 0-based char column clamped to the line length: cursor_col sits
+        # BETWEEN characters, so it must never exceed the line length
+        ce.cursor_col = clamp(col, 0, length(line))
+        ce.focused = true
+        return true
+    end
+    return false
 end
 
 # ── Helpers ────────────────────────────────────────────────────────
@@ -1293,17 +1350,33 @@ function render(ce::CodeEditor, rect::Rect, buf::Buffer)
         rect
     end
     (area.width < 1 || area.height < 1) && return
+    ce.last_area = area
 
     _ensure_tokens!(ce)
 
     line_count = length(ce.lines)
     gw = _gutter_width(ce, line_count)
-    code_width = area.width - gw
-    code_width < 1 && return
 
     # Reserve bottom row for search/command bar
     bottom_bar = (ce.mode == :search || ce.mode == :command) && area.height >= 2
     vis_height = bottom_bar ? area.height - 1 : area.height
+
+    # The editor is scrollable but showed no scrollbars —
+    # reserve a right column for the vertical scrollbar when the body overflows
+    # and a bottom row for the horizontal one (never in search/command mode,
+    # where the command row owns that line). Pure indicators: wheel/keys scroll.
+    max_line_w = maximum(ln -> textwidth(String(ln)), ce.lines; init=0)
+    need_vsb = line_count > vis_height
+    code_width = area.width - gw - (need_vsb ? 1 : 0)
+    need_hsb = !bottom_bar && max_line_w > code_width
+    vis_height -= need_hsb ? 1 : 0
+    # borrowing a row for the hsb can turn an exactly-fitting body into a
+    # vertical overflow — recheck and take the column too
+    if need_hsb && !need_vsb && line_count > vis_height
+        need_vsb = true
+        code_width -= 1
+    end
+    code_width < 1 && return
 
     # Auto-scroll vertically
     if ce.cursor_row - 1 < ce.scroll_offset
@@ -1397,6 +1470,26 @@ function render(ce::CodeEditor, rect::Rect, buf::Buffer)
             else
                 set_char!(buf, cx, y, ' ', cur_style)
             end
+        end
+    end
+
+    # Draw the scrollbars AFTER the code so they paint over
+    # any cursor/blank cells — the code loop already stops at the vsb column
+    if need_vsb
+        render(Scrollbar(line_count, vis_height, ce.scroll_offset),
+               Rect(right(area), area.y, 1, vis_height), buf)
+    end
+    if need_hsb
+        sy = area.y + vis_height
+        x0 = area.x
+        xw = right(area) - x0 + 1
+        max_off = max_line_w - code_width
+        thumb_w = max(1, round(Int, xw * code_width / max_line_w))
+        thumb_x = max_off > 0 ? round(Int, (xw - thumb_w) * ce.h_scroll / max_off) : 0
+        for (i, xpos) in enumerate(x0:(x0 + xw - 1))
+            on_thumb = (i - 1) >= thumb_x && (i - 1) < thumb_x + thumb_w
+            set_char!(buf, xpos, sy, on_thumb ? '█' : '─',
+                      on_thumb ? tstyle(:primary) : tstyle(:text_dim, dim=true))
         end
     end
 

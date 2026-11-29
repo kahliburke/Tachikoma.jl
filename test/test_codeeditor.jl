@@ -190,6 +190,103 @@
         @test !occursin("│", row1)
     end
 
+    @testset "CodeEditor: scrollbars on overflow" begin
+        # Vertical: 20 lines in a 10-row backend → a right-column scrollbar
+        # with a '█' thumb over a '│' track.
+        ce = T.CodeEditor(; text=join(["line $i" for i in 1:20], "\n"),
+                          focused=true, show_line_numbers=true)
+        ce.cursor_row = 1
+        ce.cursor_col = 0
+        tb = T.TestBackend(40, 10)
+        T.render_widget!(tb, ce)
+        # Rightmost column (x=40) is the scrollbar column
+        @test any(y -> char_at(tb, 40, y) == '█', 1:10)     # thumb
+        @test any(y -> char_at(tb, 40, y) == '│', 1:10)     # track
+        # The code body lost one column to the scrollbar
+        @test occursin("1", T.row_text(tb, 1))
+        @test occursin("line 1", T.row_text(tb, 1))
+        @test !occursin("line 11", T.row_text(tb, 1))       # 20 lines, 9 visible
+        # No scrollbar when the body fits
+        small = T.CodeEditor(; text="abc\ndef", focused=true, show_line_numbers=true)
+        tb2 = T.TestBackend(40, 10)
+        T.render_widget!(tb2, small)
+        @test all(y -> char_at(tb2, 40, y) != '█' && char_at(tb2, 40, y) != '│', 1:10)
+
+        # Horizontal: a long line in a narrow backend → a bottom '─'/'█' row
+        long = T.CodeEditor(; text="x" ^ 60, focused=true, show_line_numbers=false)
+        long.cursor_row = 1
+        long.cursor_col = 0
+        tb3 = T.TestBackend(30, 10)
+        T.render_widget!(tb3, long)
+        hrow = T.row_text(tb3, 10)                          # bottom row = hsb
+        @test occursin('█', hrow)
+        @test occursin('─', hrow)
+        # The hsb is never shown in search/command mode (the command row owns it)
+        long.mode = :command
+        long.command_buffer = collect("w")               # bar renders ':' prefix
+        tb4 = T.TestBackend(30, 10)
+        T.render_widget!(tb4, long)
+        @test !occursin('█', T.row_text(tb4, 10))           # command row instead
+        @test occursin(":w", T.row_text(tb4, 10))
+    end
+
+    @testset "CodeEditor: mouse wheel & click" begin
+        # The widget owns its mouse handling now: hit-testing against the
+        # content rect cached at render (last_area).
+        # Vertical wheel scrolls 3 rows/notch and drags the cursor into view.
+        ce = T.CodeEditor(; text=join(["line $i" for i in 1:30], "\n"),
+                          focused=true, show_line_numbers=true)
+        ce.cursor_row = 1
+        ce.cursor_col = 0
+        tb = T.TestBackend(40, 10)
+        T.render(ce, T.Rect(1, 1, 40, 10), tb.buf)
+        @test ce.last_area.height == 10
+        @test T.handle_mouse!(ce, MouseEvent(10, 5, T.mouse_scroll_down, T.mouse_press, false, false, false)) == true
+        @test ce.scroll_offset == 3
+        @test ce.cursor_row == 4                       # dragged to the view top
+        @test T.handle_mouse!(ce, MouseEvent(10, 5, T.mouse_scroll_down, T.mouse_press, false, false, false)) == true
+        @test ce.scroll_offset == 6
+        @test T.handle_mouse!(ce, MouseEvent(10, 5, T.mouse_scroll_up, T.mouse_press, false, false, false)) == true
+        @test ce.scroll_offset == 3
+        @test ce.cursor_row == 7                      # inside view [4,13] → stays
+        # Horizontal scroll events move h_scroll (floor at 0)
+        @test T.handle_mouse!(ce, MouseEvent(10, 5, T.mouse_scroll_right, T.mouse_press, false, false, false)) == true
+        @test ce.h_scroll == 3
+        @test T.handle_mouse!(ce, MouseEvent(10, 5, T.mouse_scroll_left, T.mouse_press, false, false, false)) == true
+        @test ce.h_scroll == 0
+        # Events outside the content area are ignored
+        @test T.handle_mouse!(ce, MouseEvent(100, 100, T.mouse_left, T.mouse_press, false, false, false)) == false
+
+        # Click-to-position: gutter-aware, clamped to the line length
+        ce2 = T.CodeEditor(; text="short", focused=true, show_line_numbers=true)
+        ce2.cursor_row = 1
+        ce2.cursor_col = 0
+        tb2 = T.TestBackend(40, 5)
+        T.render(ce2, T.Rect(1, 1, 40, 5), tb2.buf)
+        # gutter for 1 line is 2 cols ("1│") → click x=5 lands on 0-based col 2
+        @test T.handle_mouse!(ce2, MouseEvent(5, 1, T.mouse_left, T.mouse_press, false, false, false)) == true
+        @test ce2.cursor_row == 1
+        @test ce2.cursor_col == 2
+        @test ce2.focused
+        # clicking past the end of the line clamps to the line length
+        @test T.handle_mouse!(ce2, MouseEvent(39, 1, T.mouse_left, T.mouse_press, false, false, false)) == true
+        @test ce2.cursor_col == 5
+
+        # scroll! is the shared public entry point (used by the PgUp/PgDn keys)
+        ce3 = T.CodeEditor(; text=join(["l$i" for i in 1:25], "\n"), focused=true)
+        ce3.cursor_row = 25
+        ce3.cursor_col = 0
+        tb3 = T.TestBackend(40, 10)
+        T.render(ce3, T.Rect(1, 1, 40, 10), tb3.buf)
+        @test ce3.scroll_offset == 15                   # auto-scrolled to the bottom
+        T.scroll!(ce3, -5)
+        @test ce3.scroll_offset == 10
+        @test ce3.cursor_row == 20                      # dragged back into view
+        T.scroll!(ce3, 3)
+        @test ce3.scroll_offset == 13
+        @test ce3.cursor_row == 20                      # on the new bottom edge → stays
+    end
+
     @testset "CodeEditor: unfocused ignores keys" begin
         ce = T.CodeEditor(; text="x", focused=false)
         @test !T.handle_key!(ce, T.KeyEvent('a'))
