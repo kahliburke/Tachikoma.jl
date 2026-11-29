@@ -1181,6 +1181,10 @@ function handle_mouse!(dv::DAGView, evt::MouseEvent)::Bool
             off0 = get(dv.node_offsets, hit, (0, 0))
             dv._drag_node = (hit, evt.x, evt.y, off0[1], off0[2])
         else
+            # batch T (issue 1): clicking away from a node hides the tooltip
+            # block — the node-armed branch above pins `dv.hovered`, so the
+            # background-press branch must clear it or the tooltip lingers.
+            dv.hovered = nothing
             dv._drag = (evt.x, evt.y, dv.offset_x, dv.offset_y)
         end
         return true

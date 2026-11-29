@@ -119,6 +119,23 @@ _press(x, y) = MouseEvent(x, y, mouse_left, mouse_press, false, false, false)
         @test selected_node(dv).label == "lint"
     end
 
+    @testset "clicking away hides the tooltip" begin
+        # batch T: a click on a node pins its tooltip; a background left-press
+        # (which starts a pan drag) must dismiss it again.
+        dv = DAGView(_dag_pipeline())
+        _dag_render(dv)
+        x, y = _dag_cell(dv, :d)
+        handle_mouse!(dv, _move(x, y))
+        @test hovered_node(dv).id == :d
+        @test occursin("412/980 passed", _dag_rows(_dag_render(dv), 24))
+        # Empty-canvas press → pan starts, tooltip cleared (bottom-left corner
+        # of a 120×24 canvas is far below/left of every node box)
+        @test node_at(dv, 2, 24) === nothing
+        handle_mouse!(dv, _press(2, 24))
+        @test hovered_node(dv) === nothing
+        @test !occursin("412/980 passed", _dag_rows(_dag_render(dv), 24))
+    end
+
     @testset "keyboard follows edges" begin
         dv = DAGView(_dag_pipeline(); selected=:a)
         _dag_render(dv)
