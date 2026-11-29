@@ -120,7 +120,7 @@ _press(x, y) = MouseEvent(x, y, mouse_left, mouse_press, false, false, false)
     end
 
     @testset "clicking away hides the tooltip" begin
-        # batch T: a click on a node pins its tooltip; a background left-press
+        # Click on a node pins its tooltip; a background left-press
         # (which starts a pan drag) must dismiss it again.
         dv = DAGView(_dag_pipeline())
         _dag_render(dv)
