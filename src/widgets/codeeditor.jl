@@ -285,6 +285,7 @@ mutable struct CodeEditor
     block::Union{Block, Nothing}
     focused::Bool
     tick::Union{Int, Nothing}
+    readonly::Bool                # read-only: cursor/scroll/search live, editing keys dropped
 
     # Modal editing
     mode::Symbol                          # :insert, :normal, :search, :command
@@ -325,6 +326,7 @@ function CodeEditor(;
     block::Union{Block, Nothing}=nothing,
     focused::Bool=true,
     tick::Union{Int, Nothing}=nothing,
+    readonly::Bool=false,
     mode::Symbol=:insert,
 )
     ls = [collect(l) for l in Base.split(text, '\n'; keepempty=true)]
@@ -334,6 +336,7 @@ function CodeEditor(;
     cache = [tokenize_line(l) for l in ls]
     CodeEditor(ls, row, col, 0, 0, cache, Set{Int}(), show_line_numbers,
                tab_width, style, gutter_style, cursor_style, block, focused, tick,
+               readonly,
                mode, nothing,
                Tuple{Vector{Vector{Char}}, Int, Int}[],
                Tuple{Vector{Vector{Char}}, Int, Int}[],
@@ -587,6 +590,9 @@ end
 function handle_key!(ce::CodeEditor, evt::KeyEvent)::Bool
     ce.focused || return false
 
+    # Read-only editors keep cursor/scroll/search live but drop every editing key
+    ce.readonly && return _handle_readonly_key!(ce, evt)
+
     # Ctrl+Z → undo (any mode)
     if evt.key == :ctrl && evt.char == 'z'
         _undo!(ce)
@@ -618,6 +624,52 @@ function handle_key!(ce::CodeEditor, evt::KeyEvent)::Bool
         return _handle_command_key!(ce, evt)
     end
     false
+end
+
+# Motion keys shared by insert and normal modes — pure movement, no mutation.
+const _RO_MOTION_KEYS = (:left, :right, :up, :down, :home, :end_key, :pageup, :pagedown)
+
+# Normal-mode chars that only move the cursor, search, or yank (never edit).
+const _RO_NORMAL_CHARS = Set("hjklwbe0\$^GgnN/:y")
+
+"""Handle a key in a read-only editor: motion/search/command stay live, every
+editing key (insert chars, Enter, backspace, delete, tab, undo/redo, normal-mode
+editing operators and mode entries) is swallowed."""
+function _handle_readonly_key!(ce::CodeEditor, evt::KeyEvent)::Bool
+    # Ctrl+F → enter search (from insert or normal)
+    if evt.key == :ctrl && evt.char == 'f' && ce.mode != :search
+        ce.mode = :search
+        empty!(ce.search_query)
+        empty!(ce.search_matches)
+        ce.search_match_idx = 0
+        return true
+    end
+
+    if ce.mode == :search
+        return _handle_search_key!(ce, evt)
+    elseif ce.mode == :command
+        return _handle_command_key!(ce, evt)
+    elseif ce.mode == :insert
+        # Esc leaves insert (to normal) — allowed; everything else is read-only.
+        if evt.key == :escape
+            ce.mode = :normal
+            ce.last_edit_was_char = false
+            line_len = length(ce.lines[ce.cursor_row])
+            ce.cursor_col = min(ce.cursor_col, max(line_len - 1, 0))
+            return true
+        elseif evt.key in _RO_MOTION_KEYS
+            return _handle_insert_key!(ce, evt)
+        end
+        return true                          # typing/enter/backspace/tab: swallowed
+    end
+
+    # Normal mode
+    if evt.key in _RO_MOTION_KEYS
+        return _handle_normal_key!(ce, evt)
+    elseif evt.key == :char && evt.char in _RO_NORMAL_CHARS
+        return _handle_normal_key!(ce, evt)
+    end
+    return true                              # i/a/x/d/c/r/p/u/...: swallowed
 end
 
 # ── Insert mode ───────────────────────────────────────────────────

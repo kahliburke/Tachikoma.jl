@@ -670,3 +670,125 @@
         @test ce.cursor_col == 2
     end
 
+    @testset "CodeEditor: read-only mode" begin
+        # The default constructor stays fully editable
+        ed = T.CodeEditor(; text="hello world", focused=true)
+        @test ed.readonly == false
+
+        # Read-only: insert-mode typing / Enter / backspace are swallowed
+        ce = T.CodeEditor(; text="hello world", readonly=true, focused=true)
+        c0 = ce.cursor_col
+        @test T.handle_key!(ce, T.KeyEvent('!')) == true
+        @test T.text(ce) == "hello world"
+        @test ce.cursor_col == c0
+        @test T.editor_mode(ce) == :insert
+        @test T.handle_key!(ce, T.KeyEvent(:enter)) == true
+        @test T.text(ce) == "hello world"
+        @test length(ce.lines) == 1
+        @test T.handle_key!(ce, T.KeyEvent(:backspace)) == true
+        @test T.text(ce) == "hello world"
+
+        # Insert-mode arrow motions still move the cursor
+        @test T.handle_key!(ce, T.KeyEvent(:left)) == true
+        @test ce.cursor_col == c0 - 1
+
+        # Esc leaves insert mode and clamps the cursor inside the line
+        @test T.handle_key!(ce, T.KeyEvent(:escape)) == true
+        @test T.editor_mode(ce) == :normal
+        @test 0 <= ce.cursor_col <= 10
+
+        # Normal-mode motions move without mutating
+        ce.cursor_row = 1
+        ce.cursor_col = 5
+        @test T.handle_key!(ce, T.KeyEvent('h')) == true
+        @test ce.cursor_col == 4
+        @test T.handle_key!(ce, T.KeyEvent('l')) == true
+        @test ce.cursor_col == 5
+        ce2 = T.CodeEditor(; text="abc\ndef", readonly=true, focused=true, mode=:normal)
+        ce2.cursor_row = 1
+        ce2.cursor_col = 1
+        @test T.handle_key!(ce2, T.KeyEvent('j')) == true
+        @test ce2.cursor_row == 2
+        @test T.handle_key!(ce2, T.KeyEvent('k')) == true
+        @test ce2.cursor_row == 1
+        @test T.text(ce2) == "abc\ndef"
+
+        # Normal-mode editing keys are swallowed: no mode entry, no mutation
+        for k in ('i', 'a', 'x', 'd', 'u', 'r', 'c', 'o', 'A', 'I', 'O', 'p', 'P', '~', 'J', 'D', 'C')
+            ed3 = T.CodeEditor(; text="abc", readonly=true, focused=true, mode=:normal)
+            ed3.cursor_row = 1
+            ed3.cursor_col = 1
+            @test T.handle_key!(ed3, T.KeyEvent(k)) == true
+            @test T.editor_mode(ed3) == :normal
+            @test T.text(ed3) == "abc"
+        end
+        # Ctrl+Z undo and Ctrl+R redo are swallowed too
+        ed4 = T.CodeEditor(; text="abc", readonly=true, focused=true, mode=:normal)
+        @test T.handle_key!(ed4, T.KeyEvent(:ctrl, 'z')) == true
+        @test T.handle_key!(ed4, T.KeyEvent(:ctrl, 'r')) == true
+        @test T.text(ed4) == "abc"
+        @test T.editor_mode(ed4) == :normal
+
+        # Yank (yy) stays available and never edits
+        ed5 = T.CodeEditor(; text="abc\ndef", readonly=true, focused=true, mode=:normal)
+        ed5.cursor_row = 1
+        ed5.cursor_col = 1
+        @test T.handle_key!(ed5, T.KeyEvent('y')) == true
+        @test T.handle_key!(ed5, T.KeyEvent('y')) == true
+        @test T.text(ed5) == "abc\ndef"
+        @test length(ed5.yank_buffer) == 1
+
+        # Search stays live: '/' + query + Enter jumps and keeps matches; n/N navigate
+        ed6 = T.CodeEditor(; text="foo bar\nfoo baz", readonly=true, focused=true, mode=:normal)
+        ed6.cursor_row = 1
+        ed6.cursor_col = 0
+        @test T.handle_key!(ed6, T.KeyEvent('/')) == true
+        @test T.editor_mode(ed6) == :search
+        for c in "foo"
+            T.handle_key!(ed6, T.KeyEvent(c))
+        end
+        @test !isempty(ed6.search_matches)
+        @test T.handle_key!(ed6, T.KeyEvent(:enter)) == true
+        @test T.editor_mode(ed6) == :normal
+        @test ed6.cursor_row == 1
+        @test ed6.cursor_col == 0
+        @test T.handle_key!(ed6, T.KeyEvent('n')) == true
+        @test ed6.cursor_row == 2
+        @test T.handle_key!(ed6, T.KeyEvent('N')) == true
+        @test ed6.cursor_row == 1
+        @test T.text(ed6) == "foo bar\nfoo baz"
+
+        # Ctrl+F enters search from insert; Esc cancels (matches cleared)
+        ed7 = T.CodeEditor(; text="hello world", readonly=true, focused=true)
+        @test T.handle_key!(ed7, T.KeyEvent(:ctrl, 'f')) == true
+        @test T.editor_mode(ed7) == :search
+        for c in "world"
+            T.handle_key!(ed7, T.KeyEvent(c))
+        end
+        @test !isempty(ed7.search_matches)
+        @test T.handle_key!(ed7, T.KeyEvent(:escape)) == true
+        @test T.editor_mode(ed7) == :normal
+        @test isempty(ed7.search_matches)
+
+        # Command-line mode ':' still records the command for the host
+        ed8 = T.CodeEditor(; text="abc", readonly=true, focused=true, mode=:normal)
+        @test T.handle_key!(ed8, T.KeyEvent(':')) == true
+        @test T.editor_mode(ed8) == :command
+        for c in "wq"
+            T.handle_key!(ed8, T.KeyEvent(c))
+        end
+        @test T.handle_key!(ed8, T.KeyEvent(:enter)) == true
+        @test T.editor_mode(ed8) == :normal
+        @test T.pending_command!(ed8) == "wq"
+        @test T.text(ed8) == "abc"
+
+        # Read-only mode survives mode re-entry (no editing escape hatch)
+        ed9 = T.CodeEditor(; text="abc", readonly=true, focused=true)
+        @test T.handle_key!(ed9, T.KeyEvent(:escape)) == true
+        @test T.handle_key!(ed9, T.KeyEvent('i')) == true   # 'i' would enter insert
+        @test T.editor_mode(ed9) == :normal
+        @test T.handle_key!(ed9, T.KeyEvent('a')) == true   # 'a' would enter insert
+        @test T.editor_mode(ed9) == :normal
+        @test T.text(ed9) == "abc"
+    end
+
