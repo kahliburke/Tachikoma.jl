@@ -153,6 +153,10 @@ function _form_field_height(w)::Int
         max(2, length(w.lines) + 1)
     elseif w isa RadioGroup
         length(w.labels)
+    elseif w isa CodeEditor
+        # Multi-line editor row (closure field in spec forms): grow with content,
+        # capped so the pop-up never overflows the terminal.
+        max(4, min(length(w.lines) + 2, 10))
     elseif w isa TextInput && !isempty(w.error_msg)
         2
     elseif w isa DropDown && w.open
