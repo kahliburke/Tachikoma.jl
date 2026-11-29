@@ -91,13 +91,46 @@
         tokens = T.tokenize_line(collect("function foo(x::Int)"))
         @test length(tokens) >= 5
         @test tokens[1].kind == T.tok_keyword    # function
-        @test tokens[2].kind == T.tok_identifier  # foo
+        @test tokens[2].kind == T.tok_func       # foo( is a call
         @test tokens[3].kind == T.tok_punctuation  # (
 
         # Find the Int token
         int_tok = findfirst(t -> String(collect("function foo(x::Int)")[t.start:t.stop]) == "Int", tokens)
         @test int_tok !== nothing
         @test tokens[int_tok].kind == T.tok_type
+    end
+
+    @testset "CodeEditor: tokenizer function calls" begin
+        # A plain identifier directly followed by `(` is a function call
+        f = T.tokenize_line(collect("f(x)"))
+        @test f[1].kind == T.tok_func
+        @test f[1].stop - f[1].start + 1 == 1   # just the name, not the paren
+
+        # Not followed by `(` → plain identifier
+        g = T.tokenize_line(collect("map(f, xs)"))
+        @test g[1].kind == T.tok_func   # map(
+        @test findfirst(t -> t.kind == T.tok_identifier, g) !== nothing  # plain f
+
+        # Assignment form still counts as a call
+        foo = T.tokenize_line(collect("foo(x) = x + 1"))
+        @test foo[1].kind == T.tok_func
+
+        # Keywords / bools / builtins / capitalised types keep their kind
+        k = T.tokenize_line(collect("if (x)"))
+        @test k[1].kind == T.tok_keyword
+        c = T.tokenize_line(collect("Int(3)"))
+        @test c[1].kind == T.tok_type
+        m = T.tokenize_line(collect("missing(1)"))
+        @test m[1].kind == T.tok_builtin
+
+        # Bang functions keep the `!` in the word and still call
+        fbang = T.tokenize_line(collect("f!(x)"))
+        @test fbang[1].kind == T.tok_func
+        @test fbang[1].stop - fbang[1].start + 1 == 2   # "f!"
+
+        # Function-call tokens get the title style (not the plain text style)
+        @test T._token_style(T.tok_func) != T.tstyle(:text)
+        @test T._token_style(T.tok_func).fg == T.tstyle(:title).fg
     end
 
     @testset "CodeEditor: tokenizer strings and comments" begin

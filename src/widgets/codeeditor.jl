@@ -18,6 +18,7 @@
     tok_bool
     tok_builtin
     tok_identifier
+    tok_func
 end
 
 struct Token
@@ -199,6 +200,11 @@ function tokenize_line(chars::Vector{Char})::Vector{Token}
             else
                 tok_identifier
             end
+            # A plain identifier directly followed by `(` is a function call
+            # (keywords, bools, builtins and capitalised types keep their kind).
+            if kind == tok_identifier && j <= n && chars[j] == '('
+                kind = tok_func
+            end
             push!(tokens, Token(i, j - 1, kind))
             i = j
             continue
@@ -254,6 +260,8 @@ function _token_style(kind::TokenKind)
         tstyle(:text_bright)
     elseif kind == tok_punctuation
         tstyle(:text_dim)
+    elseif kind == tok_func
+        tstyle(:title)
     else
         tstyle(:text)
     end
