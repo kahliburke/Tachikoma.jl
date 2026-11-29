@@ -11,19 +11,22 @@ struct DataColumn
     width::Int                     # 0 = auto
     align::ColumnAlign
     format::Union{Function, Nothing}  # value -> String
+    by::Union{Function, Nothing}      # value -> sort key, nothing = identity
 end
 
 """
-    DataColumn(name, values; width=0, align=col_left, format=nothing)
+    DataColumn(name, values; width=0, align=col_left, format=nothing, by=nothing)
 
-A column in a `DataTable`. Set `width=0` for auto-sizing, `format` for custom display.
+A column in a `DataTable`. Set `width=0` for auto-sizing, `format` for custom display,
+`by` for a custom sort key (e.g. rank a status symbol before sorting).
 """
 function DataColumn(name::String, values::Vector;
     width::Int=0,
     align::ColumnAlign=col_left,
     format=nothing,
+    by=nothing,
 )
-    DataColumn(name, collect(Any, values), width, align, format)
+    DataColumn(name, collect(Any, values), width, align, format, by)
 end
 
 mutable struct DataTable
@@ -107,6 +110,25 @@ end
 
 # ── Sorting ──
 
+"""Apply the current `sort_col`/`sort_dir` to `sort_perm` (shared by all sort entry points)."""
+function _dt_sort_apply!(dt::DataTable)
+    n = _dt_nrows(dt.columns)
+    if dt.sort_dir == sort_none || dt.sort_col == 0
+        dt.sort_perm = collect(1:n)
+    else
+        col = dt.columns[dt.sort_col]
+        byf = col.by === nothing ? identity : col.by
+        # Stable sort — default sortperm (QuickSort) is unstable,
+        # so rows tied on the sort key (duplicate Runner/Status/Value strings)
+        # could swap order between rebuilds; a DataTable sort keeps the
+        # template order for equal keys (spreadsheet semantics).
+        dt.sort_perm = sortperm(col.values[1:min(n, length(col.values))];
+                                by=byf, rev=(dt.sort_dir == sort_desc),
+                                alg=MergeSort)
+    end
+    nothing
+end
+
 function sort_by!(dt::DataTable, col_idx::Int)
     (col_idx < 1 || col_idx > length(dt.columns)) && return
     if dt.sort_col == col_idx
@@ -122,16 +144,13 @@ function sort_by!(dt::DataTable, col_idx::Int)
         dt.sort_col = col_idx
         dt.sort_dir = sort_asc
     end
-
-    n = _dt_nrows(dt.columns)
-    if dt.sort_dir == sort_none || dt.sort_col == 0
-        dt.sort_perm = collect(1:n)
-    else
-        col = dt.columns[dt.sort_col]
-        dt.sort_perm = sortperm(col.values[1:min(n, length(col.values))];
-                                rev=(dt.sort_dir == sort_desc))
-    end
+    _dt_sort_apply!(dt)
 end
+
+"""Re-apply the current sort — for callers that replace `dt.columns`
+in place (e.g. live tables repainted every frame) and want the persistent
+`sort_col`/`sort_dir` re-evaluated against the new values."""
+resort!(dt::DataTable) = _dt_sort_apply!(dt)
 
 # ── Key handling ──
 
@@ -258,6 +277,28 @@ function handle_mouse!(dt::DataTable, evt::MouseEvent, content_area::Rect)::Bool
         end
     end
 
+    # Shift+wheel scrolls the columns horizontally (±1 column per notch).
+    # Routed before the plain wheel so a shifted event never falls through
+    # to the vertical list_scroll.
+    if evt.shift && (evt.button == mouse_scroll_up || evt.button == mouse_scroll_down)
+        nc = length(dt.columns)
+        data_w = max(10, dt.last_content_area.width - 2)
+        max_off = max(0, nc - _dt_visible_cols(dt, data_w))
+        dt.col_offset = clamp(dt.col_offset + (evt.button == mouse_scroll_down ? 1 : -1),
+                              0, max_off)
+        return true
+    end
+
+    # Left press on a header CELL (borders already claimed above) sorts by it
+    if evt.button == mouse_left && evt.action == mouse_press &&
+        evt.y == dt.last_content_area.y
+        col_idx = _dt_col_at_x(dt, evt.x)
+        if col_idx > 0
+            sort_by!(dt, col_idx)
+            return true
+        end
+    end
+
     n = _dt_nrows(dt.columns)
     vis_h = content_area.height - 2  # header + separator
     hit = list_hit(evt, Rect(content_area.x, content_area.y + 2, content_area.width, vis_h),
@@ -280,6 +321,22 @@ function _dt_find_border(dt::DataTable, x::Int)
         if abs(x - bx) <= 1
             return col_idx
         end
+    end
+    return 0
+end
+
+"""Column index whose header cell contains `x` (col_offset-aware, ±separators). Returns 0 if none."""
+function _dt_col_at_x(dt::DataTable, x::Int)
+    nc = length(dt.columns)
+    nc == 0 && return 0
+    nw = length(dt.last_widths)
+    cx = dt.last_content_area.x + 1        # data_x: 1-char left margin
+    for i in (dt.col_offset + 1):nc
+        w = i <= nw ? dt.last_widths[i] : 8
+        if x >= cx && x <= cx + w - 1
+            return i
+        end
+        cx += w + 1                        # between-column separator
     end
     return 0
 end
@@ -405,6 +462,10 @@ function render(dt::DataTable, rect::Rect, buf::Buffer)
 
     # Auto-scroll to keep selection visible
     vis_h = content_area.height - 2  # header + separator
+    # Clamp the scroll offset so it can't dangle below the last row;
+    # e.g. after the data shrinks between frames the stored offset may exceed
+    # the new maximum.
+    dt.offset = clamp(dt.offset, 0, max(0, n - vis_h))
     if dt.selected > 0
         if dt.selected - 1 < dt.offset
             dt.offset = dt.selected - 1

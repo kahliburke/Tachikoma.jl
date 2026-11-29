@@ -91,13 +91,46 @@
         tokens = T.tokenize_line(collect("function foo(x::Int)"))
         @test length(tokens) >= 5
         @test tokens[1].kind == T.tok_keyword    # function
-        @test tokens[2].kind == T.tok_identifier  # foo
+        @test tokens[2].kind == T.tok_func       # foo( is a call
         @test tokens[3].kind == T.tok_punctuation  # (
 
         # Find the Int token
         int_tok = findfirst(t -> String(collect("function foo(x::Int)")[t.start:t.stop]) == "Int", tokens)
         @test int_tok !== nothing
         @test tokens[int_tok].kind == T.tok_type
+    end
+
+    @testset "CodeEditor: tokenizer function calls" begin
+        # A plain identifier directly followed by `(` is a function call
+        f = T.tokenize_line(collect("f(x)"))
+        @test f[1].kind == T.tok_func
+        @test f[1].stop - f[1].start + 1 == 1   # just the name, not the paren
+
+        # Not followed by `(` → plain identifier
+        g = T.tokenize_line(collect("map(f, xs)"))
+        @test g[1].kind == T.tok_func   # map(
+        @test findfirst(t -> t.kind == T.tok_identifier, g) !== nothing  # plain f
+
+        # Assignment form still counts as a call
+        foo = T.tokenize_line(collect("foo(x) = x + 1"))
+        @test foo[1].kind == T.tok_func
+
+        # Keywords / bools / builtins / capitalised types keep their kind
+        k = T.tokenize_line(collect("if (x)"))
+        @test k[1].kind == T.tok_keyword
+        c = T.tokenize_line(collect("Int(3)"))
+        @test c[1].kind == T.tok_type
+        m = T.tokenize_line(collect("missing(1)"))
+        @test m[1].kind == T.tok_builtin
+
+        # Bang functions keep the `!` in the word and still call
+        fbang = T.tokenize_line(collect("f!(x)"))
+        @test fbang[1].kind == T.tok_func
+        @test fbang[1].stop - fbang[1].start + 1 == 2   # "f!"
+
+        # Function-call tokens get the title style (not the plain text style)
+        @test T._token_style(T.tok_func) != T.tstyle(:text)
+        @test T._token_style(T.tok_func).fg == T.tstyle(:title).fg
     end
 
     @testset "CodeEditor: tokenizer strings and comments" begin
@@ -155,6 +188,103 @@
         @test occursin("abc", row1)
         # No gutter separator
         @test !occursin("│", row1)
+    end
+
+    @testset "CodeEditor: scrollbars on overflow" begin
+        # Vertical: 20 lines in a 10-row backend → a right-column scrollbar
+        # with a '█' thumb over a '│' track.
+        ce = T.CodeEditor(; text=join(["line $i" for i in 1:20], "\n"),
+                          focused=true, show_line_numbers=true)
+        ce.cursor_row = 1
+        ce.cursor_col = 0
+        tb = T.TestBackend(40, 10)
+        T.render_widget!(tb, ce)
+        # Rightmost column (x=40) is the scrollbar column
+        @test any(y -> char_at(tb, 40, y) == '█', 1:10)     # thumb
+        @test any(y -> char_at(tb, 40, y) == '│', 1:10)     # track
+        # The code body lost one column to the scrollbar
+        @test occursin("1", T.row_text(tb, 1))
+        @test occursin("line 1", T.row_text(tb, 1))
+        @test !occursin("line 11", T.row_text(tb, 1))       # 20 lines, 9 visible
+        # No scrollbar when the body fits
+        small = T.CodeEditor(; text="abc\ndef", focused=true, show_line_numbers=true)
+        tb2 = T.TestBackend(40, 10)
+        T.render_widget!(tb2, small)
+        @test all(y -> char_at(tb2, 40, y) != '█' && char_at(tb2, 40, y) != '│', 1:10)
+
+        # Horizontal: a long line in a narrow backend → a bottom '─'/'█' row
+        long = T.CodeEditor(; text="x" ^ 60, focused=true, show_line_numbers=false)
+        long.cursor_row = 1
+        long.cursor_col = 0
+        tb3 = T.TestBackend(30, 10)
+        T.render_widget!(tb3, long)
+        hrow = T.row_text(tb3, 10)                          # bottom row = hsb
+        @test occursin('█', hrow)
+        @test occursin('─', hrow)
+        # The hsb is never shown in search/command mode (the command row owns it)
+        long.mode = :command
+        long.command_buffer = collect("w")               # bar renders ':' prefix
+        tb4 = T.TestBackend(30, 10)
+        T.render_widget!(tb4, long)
+        @test !occursin('█', T.row_text(tb4, 10))           # command row instead
+        @test occursin(":w", T.row_text(tb4, 10))
+    end
+
+    @testset "CodeEditor: mouse wheel & click" begin
+        # The widget owns its mouse handling now: hit-testing against the
+        # content rect cached at render (last_area).
+        # Vertical wheel scrolls 3 rows/notch and drags the cursor into view.
+        ce = T.CodeEditor(; text=join(["line $i" for i in 1:30], "\n"),
+                          focused=true, show_line_numbers=true)
+        ce.cursor_row = 1
+        ce.cursor_col = 0
+        tb = T.TestBackend(40, 10)
+        T.render(ce, T.Rect(1, 1, 40, 10), tb.buf)
+        @test ce.last_area.height == 10
+        @test T.handle_mouse!(ce, MouseEvent(10, 5, T.mouse_scroll_down, T.mouse_press, false, false, false)) == true
+        @test ce.scroll_offset == 3
+        @test ce.cursor_row == 4                       # dragged to the view top
+        @test T.handle_mouse!(ce, MouseEvent(10, 5, T.mouse_scroll_down, T.mouse_press, false, false, false)) == true
+        @test ce.scroll_offset == 6
+        @test T.handle_mouse!(ce, MouseEvent(10, 5, T.mouse_scroll_up, T.mouse_press, false, false, false)) == true
+        @test ce.scroll_offset == 3
+        @test ce.cursor_row == 7                      # inside view [4,13] → stays
+        # Horizontal scroll events move h_scroll (floor at 0)
+        @test T.handle_mouse!(ce, MouseEvent(10, 5, T.mouse_scroll_right, T.mouse_press, false, false, false)) == true
+        @test ce.h_scroll == 3
+        @test T.handle_mouse!(ce, MouseEvent(10, 5, T.mouse_scroll_left, T.mouse_press, false, false, false)) == true
+        @test ce.h_scroll == 0
+        # Events outside the content area are ignored
+        @test T.handle_mouse!(ce, MouseEvent(100, 100, T.mouse_left, T.mouse_press, false, false, false)) == false
+
+        # Click-to-position: gutter-aware, clamped to the line length
+        ce2 = T.CodeEditor(; text="short", focused=true, show_line_numbers=true)
+        ce2.cursor_row = 1
+        ce2.cursor_col = 0
+        tb2 = T.TestBackend(40, 5)
+        T.render(ce2, T.Rect(1, 1, 40, 5), tb2.buf)
+        # gutter for 1 line is 2 cols ("1│") → click x=5 lands on 0-based col 2
+        @test T.handle_mouse!(ce2, MouseEvent(5, 1, T.mouse_left, T.mouse_press, false, false, false)) == true
+        @test ce2.cursor_row == 1
+        @test ce2.cursor_col == 2
+        @test ce2.focused
+        # clicking past the end of the line clamps to the line length
+        @test T.handle_mouse!(ce2, MouseEvent(39, 1, T.mouse_left, T.mouse_press, false, false, false)) == true
+        @test ce2.cursor_col == 5
+
+        # scroll! is the shared public entry point (used by the PgUp/PgDn keys)
+        ce3 = T.CodeEditor(; text=join(["l$i" for i in 1:25], "\n"), focused=true)
+        ce3.cursor_row = 25
+        ce3.cursor_col = 0
+        tb3 = T.TestBackend(40, 10)
+        T.render(ce3, T.Rect(1, 1, 40, 10), tb3.buf)
+        @test ce3.scroll_offset == 15                   # auto-scrolled to the bottom
+        T.scroll!(ce3, -5)
+        @test ce3.scroll_offset == 10
+        @test ce3.cursor_row == 20                      # dragged back into view
+        T.scroll!(ce3, 3)
+        @test ce3.scroll_offset == 13
+        @test ce3.cursor_row == 20                      # on the new bottom edge → stays
     end
 
     @testset "CodeEditor: unfocused ignores keys" begin
@@ -635,5 +765,127 @@
 
         T.handle_key!(ce, T.KeyEvent(:left))
         @test ce.cursor_col == 2
+    end
+
+    @testset "CodeEditor: read-only mode" begin
+        # The default constructor stays fully editable
+        ed = T.CodeEditor(; text="hello world", focused=true)
+        @test ed.readonly == false
+
+        # Read-only: insert-mode typing / Enter / backspace are swallowed
+        ce = T.CodeEditor(; text="hello world", readonly=true, focused=true)
+        c0 = ce.cursor_col
+        @test T.handle_key!(ce, T.KeyEvent('!')) == true
+        @test T.text(ce) == "hello world"
+        @test ce.cursor_col == c0
+        @test T.editor_mode(ce) == :insert
+        @test T.handle_key!(ce, T.KeyEvent(:enter)) == true
+        @test T.text(ce) == "hello world"
+        @test length(ce.lines) == 1
+        @test T.handle_key!(ce, T.KeyEvent(:backspace)) == true
+        @test T.text(ce) == "hello world"
+
+        # Insert-mode arrow motions still move the cursor
+        @test T.handle_key!(ce, T.KeyEvent(:left)) == true
+        @test ce.cursor_col == c0 - 1
+
+        # Esc leaves insert mode and clamps the cursor inside the line
+        @test T.handle_key!(ce, T.KeyEvent(:escape)) == true
+        @test T.editor_mode(ce) == :normal
+        @test 0 <= ce.cursor_col <= 10
+
+        # Normal-mode motions move without mutating
+        ce.cursor_row = 1
+        ce.cursor_col = 5
+        @test T.handle_key!(ce, T.KeyEvent('h')) == true
+        @test ce.cursor_col == 4
+        @test T.handle_key!(ce, T.KeyEvent('l')) == true
+        @test ce.cursor_col == 5
+        ce2 = T.CodeEditor(; text="abc\ndef", readonly=true, focused=true, mode=:normal)
+        ce2.cursor_row = 1
+        ce2.cursor_col = 1
+        @test T.handle_key!(ce2, T.KeyEvent('j')) == true
+        @test ce2.cursor_row == 2
+        @test T.handle_key!(ce2, T.KeyEvent('k')) == true
+        @test ce2.cursor_row == 1
+        @test T.text(ce2) == "abc\ndef"
+
+        # Normal-mode editing keys are swallowed: no mode entry, no mutation
+        for k in ('i', 'a', 'x', 'd', 'u', 'r', 'c', 'o', 'A', 'I', 'O', 'p', 'P', '~', 'J', 'D', 'C')
+            ed3 = T.CodeEditor(; text="abc", readonly=true, focused=true, mode=:normal)
+            ed3.cursor_row = 1
+            ed3.cursor_col = 1
+            @test T.handle_key!(ed3, T.KeyEvent(k)) == true
+            @test T.editor_mode(ed3) == :normal
+            @test T.text(ed3) == "abc"
+        end
+        # Ctrl+Z undo and Ctrl+R redo are swallowed too
+        ed4 = T.CodeEditor(; text="abc", readonly=true, focused=true, mode=:normal)
+        @test T.handle_key!(ed4, T.KeyEvent(:ctrl, 'z')) == true
+        @test T.handle_key!(ed4, T.KeyEvent(:ctrl, 'r')) == true
+        @test T.text(ed4) == "abc"
+        @test T.editor_mode(ed4) == :normal
+
+        # Yank (yy) stays available and never edits
+        ed5 = T.CodeEditor(; text="abc\ndef", readonly=true, focused=true, mode=:normal)
+        ed5.cursor_row = 1
+        ed5.cursor_col = 1
+        @test T.handle_key!(ed5, T.KeyEvent('y')) == true
+        @test T.handle_key!(ed5, T.KeyEvent('y')) == true
+        @test T.text(ed5) == "abc\ndef"
+        @test length(ed5.yank_buffer) == 1
+
+        # Search stays live: '/' + query + Enter jumps and keeps matches; n/N navigate
+        ed6 = T.CodeEditor(; text="foo bar\nfoo baz", readonly=true, focused=true, mode=:normal)
+        ed6.cursor_row = 1
+        ed6.cursor_col = 0
+        @test T.handle_key!(ed6, T.KeyEvent('/')) == true
+        @test T.editor_mode(ed6) == :search
+        for c in "foo"
+            T.handle_key!(ed6, T.KeyEvent(c))
+        end
+        @test !isempty(ed6.search_matches)
+        @test T.handle_key!(ed6, T.KeyEvent(:enter)) == true
+        @test T.editor_mode(ed6) == :normal
+        @test ed6.cursor_row == 1
+        @test ed6.cursor_col == 0
+        @test T.handle_key!(ed6, T.KeyEvent('n')) == true
+        @test ed6.cursor_row == 2
+        @test T.handle_key!(ed6, T.KeyEvent('N')) == true
+        @test ed6.cursor_row == 1
+        @test T.text(ed6) == "foo bar\nfoo baz"
+
+        # Ctrl+F enters search from insert; Esc cancels (matches cleared)
+        ed7 = T.CodeEditor(; text="hello world", readonly=true, focused=true)
+        @test T.handle_key!(ed7, T.KeyEvent(:ctrl, 'f')) == true
+        @test T.editor_mode(ed7) == :search
+        for c in "world"
+            T.handle_key!(ed7, T.KeyEvent(c))
+        end
+        @test !isempty(ed7.search_matches)
+        @test T.handle_key!(ed7, T.KeyEvent(:escape)) == true
+        @test T.editor_mode(ed7) == :normal
+        @test isempty(ed7.search_matches)
+
+        # Command-line mode ':' still records the command for the host
+        ed8 = T.CodeEditor(; text="abc", readonly=true, focused=true, mode=:normal)
+        @test T.handle_key!(ed8, T.KeyEvent(':')) == true
+        @test T.editor_mode(ed8) == :command
+        for c in "wq"
+            T.handle_key!(ed8, T.KeyEvent(c))
+        end
+        @test T.handle_key!(ed8, T.KeyEvent(:enter)) == true
+        @test T.editor_mode(ed8) == :normal
+        @test T.pending_command!(ed8) == "wq"
+        @test T.text(ed8) == "abc"
+
+        # Read-only mode survives mode re-entry (no editing escape hatch)
+        ed9 = T.CodeEditor(; text="abc", readonly=true, focused=true)
+        @test T.handle_key!(ed9, T.KeyEvent(:escape)) == true
+        @test T.handle_key!(ed9, T.KeyEvent('i')) == true   # 'i' would enter insert
+        @test T.editor_mode(ed9) == :normal
+        @test T.handle_key!(ed9, T.KeyEvent('a')) == true   # 'a' would enter insert
+        @test T.editor_mode(ed9) == :normal
+        @test T.text(ed9) == "abc"
     end
 
