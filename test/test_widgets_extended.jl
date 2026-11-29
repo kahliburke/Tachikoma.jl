@@ -1427,6 +1427,102 @@
         @test result == ["Name" => "alice", "Score" => "95 pts"]
     end
 
+    @testset "DataTable custom sort key (by hook)" begin
+        # Status-style column: raw symbols, ranked with a custom sort key
+        cols = [
+            T.DataColumn("Status", [:outdated, :uptodate, :errored, :running];
+                         format=string,
+                         by=s -> s == :errored ? 1 : s == :outdated ? 2 :
+                                 s == :running ? 3 : 4),
+            T.DataColumn("Name", ["bob", "alice", "carol", "dave"]),
+        ]
+        dt = T.DataTable(cols)
+        T.sort_by!(dt, 1)
+        @test dt.sort_dir == T.sort_asc
+        @test dt.sort_perm == [3, 1, 4, 2]   # errored, outdated, running, uptodate
+        T.sort_by!(dt, 1)
+        @test dt.sort_dir == T.sort_desc
+        @test dt.sort_perm == [2, 4, 1, 3]
+        # resort! re-applies the CURRENT sort after columns are replaced in place
+        dt.columns = [T.DataColumn("Status", [:running, :uptodate];
+                                   format=string,
+                                   by=s -> s == :running ? 1 : 2),
+                      T.DataColumn("Name", ["x", "y"])]
+        T.resort!(dt)
+        @test dt.sort_col == 1
+        @test dt.sort_dir == T.sort_desc     # persisted from before
+        @test dt.sort_perm == [2, 1]         # desc: uptodate (rank 2) first
+    end
+
+    @testset "DataTable header click sorts" begin
+        cols = [
+            T.DataColumn("Name", ["bob", "alice", "carol"]),
+            T.DataColumn("Val", [2, 1, 3]),
+        ]
+        dt = T.DataTable(cols; selected=1)
+        area = T.Rect(1, 1, 40, 8)
+        buf = T.Buffer(area)
+        T.render(dt, area, buf)
+        hy = dt.last_content_area.y
+        # click the SECOND column's header cell (data_x + w1 + sep + 1)
+        data_x = dt.last_content_area.x + 1
+        cx = data_x + dt.last_widths[1] + 2
+        evt = T.MouseEvent(cx, hy, T.mouse_left, T.mouse_press, false, false, false)
+        @test T.handle_mouse!(dt, evt)
+        @test dt.sort_col == 2
+        @test dt.sort_dir == T.sort_asc
+        @test dt.sort_perm == [2, 1, 3]
+        # second click → desc, third → cleared
+        @test T.handle_mouse!(dt, evt)
+        @test dt.sort_dir == T.sort_desc
+        @test dt.sort_perm == [3, 1, 2]
+        @test T.handle_mouse!(dt, evt)
+        @test dt.sort_dir == T.sort_none
+        @test dt.sort_perm == [1, 2, 3]
+        # a press on a BORDER is claimed by the drag path, never re-sorts
+        bx = dt.last_col_positions[1][1]
+        @test T.handle_mouse!(dt, T.MouseEvent(bx, hy, T.mouse_left, T.mouse_press,
+                                               false, false, false))
+        @test dt.col_drag == 1
+        @test dt.sort_dir == T.sort_none     # untouched by the border press
+    end
+
+    @testset "DataTable shift+wheel scrolls columns" begin
+        cols = [T.DataColumn("Col$i", ["v_$(i)_$r" for r in 1:12]) for i in 1:8]
+        dt = T.DataTable(cols; selected=1)
+        area = T.Rect(1, 1, 40, 10)
+        buf = T.Buffer(area)
+        T.render(dt, area, buf)
+        @test dt.col_offset == 0
+        down = T.MouseEvent(20, 5, T.mouse_scroll_down, T.mouse_press, true, false, false)
+        @test T.handle_mouse!(dt, down)
+        @test dt.col_offset == 1
+        @test T.handle_mouse!(dt, down)
+        @test dt.col_offset == 2
+        up = T.MouseEvent(20, 5, T.mouse_scroll_up, T.mouse_press, true, false, false)
+        @test T.handle_mouse!(dt, up)
+        @test dt.col_offset == 1
+        # an UNSHIFTED wheel scrolls ROWS (±1/notch) and leaves columns alone
+        before = dt.offset
+        @test T.handle_mouse!(dt, T.MouseEvent(20, 5, T.mouse_scroll_down, T.mouse_press,
+                                               false, false, false))
+        @test dt.col_offset == 1
+        @test dt.offset == before + 1
+    end
+
+    @testset "DataTable render clamps scroll offset" begin
+        cols = [T.DataColumn("X", [string(i) for i in 1:10])]
+        dt = T.DataTable(cols; selected=0)
+        area = T.Rect(1, 1, 20, 4)        # vis_h = 4 − 2 = 2
+        buf = T.Buffer(area)
+        dt.offset = 99
+        T.render(dt, area, buf)
+        @test dt.offset == 8              # max(0, 10 − 2)
+        dt.offset = 3                     # already valid → untouched
+        T.render(dt, area, buf)
+        @test dt.offset == 3
+    end
+
     # ═════════════════════════════════════════════════════════════════
     # Batch 5: Tables.jl extension
     # ═════════════════════════════════════════════════════════════════
