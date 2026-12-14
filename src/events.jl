@@ -361,6 +361,22 @@ function csi_to_key(params::Vector{UInt8}, final::Char)
     final == 'R' && return KeyEvent(:f3, action)
     final == 'S' && return KeyEvent(:f4, action)
     if final == '~' && !isempty(params)
+        # xterm modifyOtherKeys: CSI 27 ; <modifiers> ; <keycode> ~
+        # The modifiers field is 1 + a bit mask (1 Shift, 2 Alt, 4 Ctrl) and
+        # keycode is the base key; reuse the Kitty key mapping so shifted
+        # symbols come from the same shift table.
+        ps = String(copy(params))
+        if startswith(ps, "27;")
+            parts = Base.split(ps, ';')
+            mods = length(parts) >= 2 ? something(tryparse(Int, parts[2]), 1) : 1
+            keycode = length(parts) >= 3 ? something(tryparse(Int, parts[3]), 0) : 0
+            mods < 1 && (mods = 1)
+            mb = mods - 1
+            return _kitty_keycode_to_event(
+                keycode, nothing, "",
+                (mb & 1) != 0, (mb & 2) != 0, (mb & 4) != 0, action,
+            )
+        end
         n = parse_csi_num(params)
         n == 2  && return KeyEvent(:insert, action)
         n == 3  && return KeyEvent(:delete, action)
