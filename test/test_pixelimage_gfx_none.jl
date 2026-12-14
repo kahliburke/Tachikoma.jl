@@ -11,17 +11,14 @@ println("Text area px:  ", T.TEXT_AREA_PX[])
 println("Sixel area px: ", T.SIXEL_AREA_PX[])
 println()
 
-# Kitty graphics probe (needs raw mode + stdin reading)
-T.set_raw_mode!(true)
-Base.start_reading(stdin)
-kitty_gfx = T._detect_kitty_graphics!(stdout)
-kitty_kbd = T._detect_kitty_keyboard!(stdout)
-Base.stop_reading(stdin)
-T.set_raw_mode!(false)
+replies = T._probe_terminal(T._probe_query(kitty_keyboard = true, kitty_graphics = true))
+kitty_gfx = replies.kitty_graphics
+kitty_kbd = replies.kitty_keyboard
 
 println("Kitty graphics: ", kitty_gfx)
 println("Kitty keyboard: ", kitty_kbd)
 println()
 
-proto = kitty_gfx ? T.gfx_kitty : T.SIXEL_AREA_PX[].w > 0 ? T.gfx_sixel : T.gfx_none
+proto = kitty_gfx ? T.gfx_kitty :
+        (T.SIXEL_AREA_PX[].w > 0 || replies.da1_sixel) ? T.gfx_sixel : T.gfx_none
 println("Would use: ", proto)

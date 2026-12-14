@@ -242,21 +242,34 @@ Detect terminal cell pixel dimensions. Tries in order:
 3. `\\e[16t` escape sequence (cell size report)
 4. `\\e[14t` escape sequence (text area report)
 
-Then queries XTSMGRAPHICS (`\\e[?2;1;0S`) for the actual sixel
+Also queries XTSMGRAPHICS (`\\e[?2;1;0S`) for the actual sixel
 rendering pixel dimensions. This is critical because many terminals
 report logical pixels via ioctl/escape sequences but render sixel
 at device pixel resolution (e.g. macOS Retina).
+
+The escape-sequence queries share one round trip (see `_probe_terminal`).
+`enter_tui!` runs this detection as part of its own probe, so call this
+directly only when pixel sizes are needed outside a TUI session.
 
 Updates `CELL_PX[]`, `TEXT_AREA_PX[]`, `TEXT_AREA_CELLS[]`, and
 `SIXEL_AREA_PX[]`.
 Falls back to defaults `(w=8, h=16)` if all methods fail.
 """
 function detect_cell_pixels!()
+    need_cell_px = !_detect_cell_pixels_local!()
+    _apply_pixel_replies!(_probe_terminal(_probe_query(cell_px = need_cell_px, sixel = true)))
+    nothing
+end
+
+"""
+    _detect_cell_pixels_local!() → Bool
+
+Load the sixel scale and try the cell-size sources that need no terminal
+I/O (preferences, then ioctl). Returns whether the cell size is now known.
+"""
+function _detect_cell_pixels_local!()
     _load_sixel_scale!()
-    _detect_cell_pixels_prefs!() && (_detect_sixel_geometry!(); return)
-    _detect_cell_pixels_ioctl!() && (_detect_sixel_geometry!(); return)
-    _detect_cell_pixels_escape!()
-    _detect_sixel_geometry!()
+    _detect_cell_pixels_prefs!() || _detect_cell_pixels_ioctl!()
 end
 
 """
@@ -275,80 +288,191 @@ function _load_sixel_scale!()
     SIXEL_SCALE[] = (w=sw, h=sh)
 end
 
+# ── Terminal capability probe ─────────────────────────────────────────
+#
+# All queries go out in one write, followed by a Primary Device Attributes
+# request (DA1, `CSI c`). Terminals answer queries in the order they receive
+# them, and every terminal answers DA1, so its reply marks the end: a query
+# still unanswered by then is unsupported. Detection costs one round trip
+# instead of a fixed wait per query; the timeout only matters for a terminal
+# that never answers DA1.
+
+const _DA1_QUERY        = "\e[c"
+const _DA1_REPLY        = r"\e\[\?([\d;]*)c"
+const _CELL_PX_QUERY    = "\e[16t\e[14t"   # cell size, then text area size
+const _SIXEL_GEOM_QUERY = "\e[?2;1;0S"     # XTSMGRAPHICS: read sixel geometry
+# 1×1 query image (a=q: check support, display nothing) with id 31 to match the reply.
+const _KITTY_GFX_QUERY  = "\e_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\e\\"
+const _PROBE_TIMEOUT    = 0.5
+
 """
-    _detect_sixel_geometry!()
+    _ProbeReplies
 
-Query the actual sixel rendering pixel dimensions via XTSMGRAPHICS
-(`\\e[?2;1;0S`). This is the definitive way to determine sixel pixel
-geometry — it returns the real rendering dimensions regardless of
-DPI scaling, font size, or terminal coordinate system quirks.
-
-Supported by WezTerm, xterm, foot, mlterm, and other sixel-capable
-terminals. Falls back gracefully (SIXEL_AREA_PX stays at (0,0)) on
-terminals that don't respond.
-
-Updates `SIXEL_AREA_PX[]`.
+The terminal's answers to a `_probe_terminal` query. Fields stay `nothing` or
+`false` for queries that were not sent or not answered; `answered` is true
+when the DA1 reply arrived.
 """
-function _detect_sixel_geometry!()
-    @static Sys.iswindows() && return
-    # Try via /dev/tty (works even when stdin/stdout are redirected)
-    # O_RDWR=2, O_NONBLOCK=4 on macOS (0x800 on Linux)
-    o_nonblock = @static (Sys.isapple() || Sys.isbsd()) ? 0x0004 : 0x0800
-    tty_fd = ccall(:open, Cint, (Cstring, Cint), "/dev/tty", 2 | o_nonblock)
-    tty_fd == -1 && return
+Base.@kwdef struct _ProbeReplies
+    cell_px::Union{Nothing,NTuple{2,Int}}       = nothing  # CSI 16 t → (w, h)
+    text_area_px::Union{Nothing,NTuple{2,Int}}  = nothing  # CSI 14 t → (w, h)
+    sixel_area_px::Union{Nothing,NTuple{2,Int}} = nothing  # XTSMGRAPHICS → (w, h)
+    kitty_keyboard::Bool = false
+    kitty_graphics::Bool = false
+    da1_sixel::Bool      = false  # DA1 lists attribute 4, sixel graphics
+    answered::Bool       = false
+end
 
-    try
-        # Save terminal settings
-        old_termios = _termios_buffer()
-        ccall(:tcgetattr, Cint, (Cint, Ptr{UInt8}), tty_fd, old_termios)
+"""
+    _probe_query(; cell_px, sixel, kitty_keyboard, kitty_graphics) → String
 
-        # Set raw mode
-        raw_termios = copy(old_termios)
-        ccall(:cfmakeraw, Cvoid, (Ptr{UInt8},), raw_termios)
-        ccall(:tcsetattr, Cint, (Cint, Cint, Ptr{UInt8}), tty_fd, 0, raw_termios)
+The escape sequences for the requested queries, terminated by DA1.
+"""
+function _probe_query(; cell_px::Bool = false, sixel::Bool = false,
+                        kitty_keyboard::Bool = false, kitty_graphics::Bool = false)
+    string(cell_px        ? _CELL_PX_QUERY       : "",
+           sixel          ? _SIXEL_GEOM_QUERY    : "",
+           kitty_keyboard ? KITTY_KEYBOARD_QUERY : "",
+           kitty_graphics ? _KITTY_GFX_QUERY     : "",
+           _DA1_QUERY)
+end
 
-        # Drain stale input (non-blocking, so won't hang)
-        drain_buf = zeros(UInt8, 256)
-        while ccall(:read, Cssize_t, (Cint, Ptr{UInt8}, Csize_t),
-                     tty_fd, drain_buf, 256) > 0
+"""
+    _parse_probe_replies(bytes) → _ProbeReplies
+
+Pick the answers to `_probe_query`'s queries out of the bytes the terminal sent.
+"""
+function _parse_probe_replies(bytes::AbstractVector{UInt8})
+    s = String(copy(bytes))
+    da1 = match(_DA1_REPLY, s)
+    attrs = da1 === nothing ? SubString{String}[] : Base.split(da1[1], ';')
+    _ProbeReplies(
+        # CSI t replies give height first; XTSMGRAPHICS gives width first.
+        cell_px        = _reply_dims(match(r"\e\[6;(\d+);(\d+)t", s), 2, 1),
+        text_area_px   = _reply_dims(match(r"\e\[4;(\d+);(\d+)t", s), 2, 1),
+        sixel_area_px  = _reply_dims(match(r"\e\[\?2;0;(\d+);(\d+)S", s), 1, 2),
+        kitty_keyboard = occursin(r"\e\[\?\d*u", s),
+        kitty_graphics = occursin(r"\e_G[^\e]*i=31", s),
+        # The first DA1 parameter is the conformance level; attributes follow.
+        da1_sixel      = length(attrs) > 1 && "4" in @view(attrs[2:end]),
+        answered       = da1 !== nothing,
+    )
+end
+
+# Captures `a` and `b` of a reply match as (w, h), or `nothing` if absent or out of range.
+function _reply_dims(m, a::Int, b::Int)
+    m === nothing && return nothing
+    w = tryparse(Int, m[a])
+    h = tryparse(Int, m[b])
+    (w === nothing || h === nothing) ? nothing : (w, h)
+end
+
+"""
+    _collect_probe_reply(read_available; timeout) → Vector{UInt8}
+
+Gather reply bytes until the DA1 reply arrives or `timeout` seconds pass.
+`read_available()` returns the bytes ready now, empty when there are none.
+"""
+function _collect_probe_reply(read_available; timeout::Real = _PROBE_TIMEOUT)
+    response = UInt8[]
+    deadline = time() + timeout
+    while true
+        chunk = read_available()
+        if isempty(chunk)
+            time() >= deadline && break
+            sleep(0.001)
+        else
+            append!(response, chunk)
+            UInt8('c') in chunk && occursin(_DA1_REPLY, String(copy(response))) && break
         end
-
-        # Send XTSMGRAPHICS query: Pi=2 (sixel geometry), Pa=1 (read)
-        query = Vector{UInt8}(codeunits("\e[?2;1;0S"))
-        ccall(:write, Cssize_t, (Cint, Ptr{UInt8}, Csize_t),
-               tty_fd, query, length(query))
-
-        # Read response: \e[?2;0;W;HS (poll with non-blocking reads)
-        response = UInt8[]
-        deadline = time() + 0.5
-        buf = zeros(UInt8, 1)
-        while time() < deadline
-            n = ccall(:read, Cssize_t, (Cint, Ptr{UInt8}, Csize_t),
-                       tty_fd, buf, 1)
-            if n > 0
-                push!(response, buf[1])
-                buf[1] == UInt8('S') && break
-            else
-                sleep(0.002)
-            end
-        end
-
-        # Restore terminal settings
-        ccall(:tcsetattr, Cint, (Cint, Cint, Ptr{UInt8}), tty_fd, 0, old_termios)
-
-        # Parse response
-        str = String(response)
-        m = match(r"\e\[\?2;0;(\d+);(\d+)S", str)
-        m === nothing && return
-        sw = parse(Int, m.captures[1])
-        sh = parse(Int, m.captures[2])
-        (sw > 0 && sh > 0) || return
-        SIXEL_AREA_PX[] = (w=sw, h=sh)
-    catch
-        # Non-fatal: SIXEL_AREA_PX stays at (0,0)
-    finally
-        ccall(:close, Cint, (Cint,), tty_fd)
     end
+    response
+end
+
+"""
+    _probe_terminal(query, out = stdout; timeout) → _ProbeReplies
+
+Send `query` (from `_probe_query`) to the terminal this process runs in and
+parse what comes back. On Unix the probe opens `/dev/tty` and switches it to
+raw mode itself, restoring the previous mode afterwards, so it works whatever
+stdin and stdout are attached to and must run while nothing else is reading
+the terminal. On Windows it writes to `out` and reads through stdin.
+"""
+function _probe_terminal(query::AbstractString, out::IO = stdout;
+                         timeout::Real = _PROBE_TIMEOUT)
+    try
+        bytes = @static Sys.iswindows() ? _probe_stdin(query, out, timeout) :
+                                          _probe_devtty(query, timeout)
+        _parse_probe_replies(bytes)
+    catch
+        _ProbeReplies()
+    end
+end
+
+function _probe_devtty(query::AbstractString, timeout::Real)
+    o_nonblock = @static (Sys.isapple() || Sys.isbsd()) ? 0x0004 : 0x0800
+    fd = ccall(:open, Cint, (Cstring, Cint), "/dev/tty", 2 | o_nonblock)  # O_RDWR
+    fd == -1 && return UInt8[]
+    old = _termios_buffer()
+    saved = false
+    try
+        saved = ccall(:tcgetattr, Cint, (Cint, Ptr{UInt8}), fd, old) == 0
+        saved || return UInt8[]
+        raw = copy(old)
+        ccall(:cfmakeraw, Cvoid, (Ptr{UInt8},), raw)
+        ccall(:tcsetattr, Cint, (Cint, Cint, Ptr{UInt8}), fd, 0, raw)
+        buf = zeros(UInt8, 256)
+        read_available = () -> begin
+            n = ccall(:read, Cssize_t, (Cint, Ptr{UInt8}, Csize_t), fd, buf, length(buf))
+            n > 0 ? buf[1:n] : UInt8[]
+        end
+        while !isempty(read_available()) end  # discard input typed before the probe
+        q = Vector{UInt8}(codeunits(query))
+        ccall(:write, Cssize_t, (Cint, Ptr{UInt8}, Csize_t), fd, q, length(q))
+        _collect_probe_reply(read_available; timeout)
+    finally
+        saved && ccall(:tcsetattr, Cint, (Cint, Cint, Ptr{UInt8}), fd, 0, old)
+        ccall(:close, Cint, (Cint,), fd)
+    end
+end
+
+function _probe_stdin(query::AbstractString, out::IO, timeout::Real)
+    stdin isa Base.TTY || return UInt8[]
+    set_raw_mode!(true)
+    Base.start_reading(stdin)
+    try
+        while bytesavailable(stdin) > 0
+            read(stdin, UInt8)
+        end
+        print(out, query)
+        Base.flush(out)
+        _collect_probe_reply(() -> bytesavailable(stdin) > 0 ? readavailable(stdin) : UInt8[];
+                             timeout)
+    finally
+        Base.stop_reading(stdin)
+        while bytesavailable(stdin) > 0
+            read(stdin, UInt8)
+        end
+        set_raw_mode!(false)
+    end
+end
+
+"""
+    _apply_pixel_replies!(r::_ProbeReplies)
+
+Store the pixel sizes a probe reported in `CELL_PX`, `TEXT_AREA_PX`,
+`TEXT_AREA_CELLS` and `SIXEL_AREA_PX`. The cell size report is preferred
+over the text area report.
+"""
+function _apply_pixel_replies!(r::_ProbeReplies)
+    if r.cell_px !== nothing && _set_cell_pixel_direct!(r.cell_px...)
+    elseif r.text_area_px !== nothing
+        sz = terminal_size()
+        _set_cell_pixel_info!(r.text_area_px..., sz.cols, sz.rows)
+    end
+    if r.sixel_area_px !== nothing && all(>(0), r.sixel_area_px)
+        SIXEL_AREA_PX[] = (w = r.sixel_area_px[1], h = r.sixel_area_px[2])
+    end
+    nothing
 end
 
 function _set_cell_pixel_info!(pixel_w::Int, pixel_h::Int,
@@ -423,176 +547,6 @@ function _detect_cell_pixels_ioctl!()
         end
     end
     false
-end
-
-"""
-    _detect_cell_pixels_escape!()
-
-Query terminal via escape sequences. Tries:
-- `\\e[16t` → cell size (ESC [ 6 ; h ; w t) — most direct
-- `\\e[14t` → text area pixels (ESC [ 4 ; h ; w t) — fallback
-
-Temporarily enters raw mode to read responses.
-"""
-function _detect_cell_pixels_escape!()
-    stdin isa Base.TTY || return
-
-    set_raw_mode!(true)
-    Base.start_reading(stdin)
-
-    # Drain stale bytes
-    while bytesavailable(stdin) > 0
-        read(stdin, UInt8)
-    end
-
-    # Send both queries — terminal will respond to whichever it supports.
-    # \e[16t → ESC[6;h;w t  (cell pixel size)
-    # \e[14t → ESC[4;h;w t  (text area pixel size)
-    print(stdout, "\e[16t\e[14t")
-    Base.flush(stdout)
-
-    # Collect all responses
-    deadline = time() + 0.5
-    response = UInt8[]
-    t_count = 0
-    while time() < deadline
-        if bytesavailable(stdin) > 0
-            b = read(stdin, UInt8)
-            push!(response, b)
-            if b == UInt8('t')
-                t_count += 1
-                t_count >= 2 && break  # got both responses
-            end
-        else
-            sleep(0.002)
-        end
-    end
-
-    Base.stop_reading(stdin)
-
-    while bytesavailable(stdin) > 0
-        read(stdin, UInt8)
-    end
-
-    set_raw_mode!(false)
-
-    str = String(response)
-
-    # Try \e[16t response first (cell size — most direct)
-    m16 = match(r"\e\[6;(\d+);(\d+)t", str)
-    if m16 !== nothing
-        ch = parse(Int, m16.captures[1])
-        cw = parse(Int, m16.captures[2])
-        if _set_cell_pixel_direct!(cw, ch)
-            return
-        end
-    end
-
-    # Fall back to \e[14t response (text area)
-    m14 = match(r"\e\[4;(\d+);(\d+)t", str)
-    m14 === nothing && return
-
-    pixel_h = parse(Int, m14.captures[1])
-    pixel_w = parse(Int, m14.captures[2])
-
-    sz = terminal_size()
-    _set_cell_pixel_info!(pixel_w, pixel_h, sz.cols, sz.rows)
-end
-
-# ── Kitty keyboard protocol detection ────────────────────────────────
-
-"""
-    _detect_kitty_keyboard!(io::IO) -> Bool
-
-Query terminal for Kitty keyboard protocol support via `CSI ? u`.
-Writes query to `io` (should be the terminal output, e.g. /dev/tty),
-reads response from the input stream. Returns true if terminal responds
-with `CSI ? flags u`. Must be called after raw mode and start_input!().
-"""
-function _detect_kitty_keyboard!(io::IO)
-    inp = _input_io()
-    # Drain stale bytes
-    while bytesavailable(inp) > 0
-        read(inp, UInt8)
-    end
-
-    print(io, KITTY_KEYBOARD_QUERY)
-    Base.flush(io)
-
-    # Collect response with 100ms timeout
-    response = UInt8[]
-    deadline = time() + 0.1
-    while time() < deadline
-        if bytesavailable(inp) > 0
-            b = read(inp, UInt8)
-            push!(response, b)
-            b == UInt8('u') && break
-        else
-            sleep(0.002)
-        end
-    end
-
-    # Drain any remaining response bytes
-    while bytesavailable(inp) > 0
-        read(inp, UInt8)
-    end
-
-    str = String(response)
-    return occursin(r"\e\[\?\d*u", str)
-end
-
-# ── Kitty graphics protocol detection ─────────────────────────────────
-
-"""
-    _detect_kitty_graphics!(io::IO) -> Bool
-
-Query terminal for Kitty graphics protocol support by sending a
-minimal 1×1 query image (`a=q,t=d,f=24`) with a unique id (`i=31`).
-Returns true if the terminal responds with `_G` and `i=31`.
-Must be called after raw mode and start_input!().
-"""
-function _detect_kitty_graphics!(io::IO)
-    inp = _input_io()
-    # Drain stale bytes
-    while bytesavailable(inp) > 0
-        read(inp, UInt8)
-    end
-
-    # Send query: 1×1 pixel, direct data, query action, suppress display
-    # AAAA = base64 of a single black pixel (3 bytes RGB → 4 bytes base64)
-    print(io, "\e_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\e\\")
-    Base.flush(io)
-
-    # Collect response with 100ms timeout
-    response = UInt8[]
-    deadline = time() + 0.1
-    while time() < deadline
-        if bytesavailable(inp) > 0
-            b = read(inp, UInt8)
-            push!(response, b)
-            # Response ends with ESC \ (ST)
-            if length(response) >= 2 &&
-               response[end-1] == UInt8('\e') && b == UInt8('\\')
-                break
-            end
-        else
-            sleep(0.002)
-        end
-    end
-
-    # Drain any remaining response bytes — some terminals (e.g. iTerm)
-    # send multiple responses; wait briefly for stragglers to arrive
-    drain_deadline = time() + 0.05
-    while time() < drain_deadline
-        if bytesavailable(inp) > 0
-            read(inp, UInt8)
-        else
-            sleep(0.002)
-        end
-    end
-
-    str = String(response)
-    return occursin("_G", str) && occursin("i=31", str)
 end
 
 """
@@ -1421,9 +1375,38 @@ not, since an injected `io` leaves it `nothing`.
 """
 _is_remote_terminal(t::Terminal) = t.remote_tty_path !== nothing || t.external_size
 
+"""
+    _gfx_override() → Union{GraphicsProtocol,Nothing}
+
+The graphics protocol forced by `TACHIKOMA_GFX=kitty|sixel|none`, if set.
+"""
+function _gfx_override()
+    v = lowercase(get(ENV, "TACHIKOMA_GFX", ""))
+    v == "kitty" ? gfx_kitty : v == "sixel" ? gfx_sixel : v == "none" ? gfx_none : nothing
+end
+
 function enter_tui!(t::Terminal; remote_tty::Bool = _is_remote_terminal(t))
     print(t.io, ALT_SCREEN_ON, CURSOR_HIDE, CLEAR_SCREEN)
     Base.flush(t.io)
+    gfx_override = _gfx_override()
+    env_proto = _detect_graphics_from_env()
+    # A remote TTY is never queried: replies would buffer in its input and
+    # corrupt its shell after the TUI exits. A local one is probed once, before
+    # raw mode and input start, since the probe reads the replies itself.
+    # Well-known terminals skip the kitty graphics query: their protocol comes
+    # from the environment (and WezTerm/iTerm2 have incomplete kitty support).
+    replies = if remote_tty
+        _ProbeReplies()
+    else
+        need_cell_px = !_detect_cell_pixels_local!()
+        r = _probe_terminal(_probe_query(cell_px = need_cell_px, sixel = true,
+                                         kitty_keyboard = true,
+                                         kitty_graphics = gfx_override === nothing &&
+                                                          env_proto == gfx_none),
+                            t.io)
+        _apply_pixel_replies!(r)
+        r
+    end
     if remote_tty
         # Remote TTY: open the remote fd for input and set it to raw mode via
         # termios directly.  Do NOT set raw mode on the local Julia stdin —
@@ -1443,56 +1426,21 @@ function enter_tui!(t::Terminal; remote_tty::Bool = _is_remote_terminal(t))
         Base.flush(t.io)
     end
     start_input!()
-    if !remote_tty
-        # Detect and enable Kitty keyboard protocol
-        t.kitty_keyboard = _detect_kitty_keyboard!(t.io)
-        if t.kitty_keyboard
-            print(t.io, KITTY_KEYBOARD_ON)
-            Base.flush(t.io)
-        end
-        # Detect graphics protocol (TACHIKOMA_GFX=kitty|sixel|none to override)
-        gfx_env = lowercase(get(ENV, "TACHIKOMA_GFX", ""))
-        if gfx_env == "kitty"
-            t.graphics_protocol = gfx_kitty
-        elseif gfx_env == "sixel"
-            t.graphics_protocol = gfx_sixel
-        elseif gfx_env == "none"
-            t.graphics_protocol = gfx_none
-        else
-            # Fast path: ENV-based detection for well-known terminals avoids
-            # the 100ms kitty probe round-trip (and correctly skips kitty probing
-            # for WezTerm/iTerm2 which have incomplete kitty graphics support).
-            env_proto = _detect_graphics_from_env()
-            if env_proto != gfx_none
-                t.graphics_protocol = env_proto
-            else
-                # Unknown terminal: probe for Kitty graphics support, then
-                # fall back to sixel if the XTSMGRAPHICS query succeeded.
-                kitty_gfx = _detect_kitty_graphics!(t.io)
-                if kitty_gfx
-                    t.graphics_protocol = gfx_kitty
-                elseif SIXEL_AREA_PX[].w > 0
-                    t.graphics_protocol = gfx_sixel
-                else
-                    t.graphics_protocol = gfx_none
-                end
-            end
-        end
+    t.kitty_keyboard = replies.kitty_keyboard
+    if t.kitty_keyboard
+        print(t.io, KITTY_KEYBOARD_ON)
+        Base.flush(t.io)
+    end
+    t.graphics_protocol = if gfx_override !== nothing
+        gfx_override
+    elseif env_proto != gfx_none || remote_tty
+        env_proto
+    elseif replies.kitty_graphics
+        gfx_kitty
+    elseif SIXEL_AREA_PX[].w > 0 || replies.da1_sixel
+        gfx_sixel
     else
-        # Remote TTY: skip all terminal queries (responses would buffer in the
-        # remote TTY's input and corrupt its shell after the TUI exits).
-        # Honour TACHIKOMA_GFX env override first; fall back to ENV-based
-        # detection which is safe to use without sending any escape sequences.
-        gfx_env = lowercase(get(ENV, "TACHIKOMA_GFX", ""))
-        t.graphics_protocol = if gfx_env == "kitty"
-            gfx_kitty
-        elseif gfx_env == "sixel"
-            gfx_sixel
-        elseif gfx_env == "none"
-            gfx_none
-        else
-            _detect_graphics_from_env()
-        end
+        gfx_none
     end
     GRAPHICS_PROTOCOL[] = t.graphics_protocol
     # Clear any probe artifacts (some terminals render APC/CSI probe bytes as
@@ -1695,10 +1643,6 @@ function with_terminal(f::Function; io=nothing, tty_out=nothing, tty_size=nothin
                                 "is required when `io` is given -- an injected sink " *
                                 "cannot be probed for its size"))
         end
-        # Skip pixel detection when frames go anywhere but the current terminal —
-        # detection queries the CURRENT terminal, so its escape-sequence replies
-        # buffer up in the wrong place and corrupt that terminal on exit.
-        _remote || detect_cell_pixels!()
         tty_io = if io !== nothing
             io
         elseif tty_out !== nothing
@@ -1732,8 +1676,9 @@ function with_terminal(f::Function; io=nothing, tty_out=nothing, tty_size=nothin
         t = Terminal(io = tty_io, size = sz, remote_tty_path = tty_out,
                      external_size = io !== nothing)
         # remote_tty is what keeps this off the local terminal: it skips raw mode
-        # on the process's own stdin, and skips the kitty/graphics probes that
-        # would write to a terminal that is not where the frames are going. With
+        # on the process's own stdin, and skips the terminal probe (pixel sizes,
+        # kitty, sixel) that would query a terminal that is not where the frames
+        # are going. With
         # `io` there is no remote_tty_path either, so `_start_remote_input!` is
         # correctly skipped -- an injected sink's input arrives by whatever route
         # the caller chose (see `INPUT_IO`), not from a tty this process can open.
