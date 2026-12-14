@@ -679,6 +679,39 @@
         @test evt.action == T.key_press
     end
 
+    @testset "xterm modifyOtherKeys parsing" begin
+        # Shift+printable keys: CSI 27 ; 2 ; key ~
+        evt = T.csi_to_key(Vector{UInt8}(codeunits("27;2;108")), '~')
+        @test evt isa T.KeyEvent
+        @test evt.key == :char && evt.char == 'L' && evt.action == T.key_press
+
+        evt = T.csi_to_key(Vector{UInt8}(codeunits("27;2;47")), '~')
+        @test evt.key == :char && evt.char == '?'
+
+        # Unmodified key
+        evt = T.csi_to_key(Vector{UInt8}(codeunits("27;1;108")), '~')
+        @test evt.key == :char && evt.char == 'l'
+
+        # Ctrl combinations
+        evt = T.csi_to_key(Vector{UInt8}(codeunits("27;5;103")), '~')
+        @test evt.key == :ctrl && evt.char == 'g'
+
+        evt = T.csi_to_key(Vector{UInt8}(codeunits("27;5;99")), '~')
+        @test evt.key == :ctrl_c
+
+        # Alt combinations
+        evt = T.csi_to_key(Vector{UInt8}(codeunits("27;3;102")), '~')
+        @test evt.key == :char && evt.char == 'f'
+
+        # Combined Shift+Alt
+        evt = T.csi_to_key(Vector{UInt8}(codeunits("27;4;102")), '~')
+        @test evt.key == :char && evt.char == 'f'
+
+        # Non-modifyOtherKeys ~ sequences are unaffected
+        evt = T.csi_to_key(Vector{UInt8}(codeunits("3")), '~')
+        @test evt.key == :delete
+    end
+
     @testset "Backward compat: SGR mouse still works with new csi_to_key" begin
         params = Vector{UInt8}(codeunits("<0;10;20"))
         evt = T.csi_to_key(params, 'M')
