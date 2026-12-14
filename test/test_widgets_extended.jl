@@ -559,6 +559,25 @@
         result = T.find_text(tb, "find me")
         @test result !== nothing
         @test result.y == 3
+
+        # Multi-byte character before the match: find_text must report the
+        # on-screen cell column, not the UTF-8 code-unit offset.
+        tb_utf8 = T.TestBackend(10, 1)
+        T.set_string!(tb_utf8.buf, 1, 1, "φ Test")
+        @test T.find_text(tb_utf8, "Test") == (x = 3, y = 1)
+        @test T.find_text(tb_utf8, "φ") == (x = 1, y = 1)
+
+        # Combining mark before the match: the mark lives in the preceding
+        # cell's suffix and must not add an extra column.
+        tb_combining = T.TestBackend(10, 1)
+        T.set_string!(tb_combining.buf, 1, 1, "caf" * "e\u0301" * " ok")
+        @test startswith(T.row_text(tb_combining, 1), "caf" * "e\u0301" * " ok")
+        @test T.find_text(tb_combining, "ok") == (x = 6, y = 1)
+
+        # Both a multi-byte glyph and a combining mark before the match.
+        tb_both = T.TestBackend(12, 1)
+        T.set_string!(tb_both.buf, 1, 1, "φ " * "e\u0301" * "Test")
+        @test T.find_text(tb_both, "Test") == (x = 4, y = 1)
     end
 
     @testset "TestBackend style_at" begin
